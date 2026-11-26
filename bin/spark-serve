@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# spark-serve on the Spark itself (json_inference/spark.py); json-lab's sparks/weekend.nix puts it on PATH.
+repo="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
+INFERENCE_CLUSTER="${INFERENCE_CLUSTER:-spark-2}" PYTHONPATH="$repo${PYTHONPATH:+:$PYTHONPATH}" exec python3 -m json_inference.spark serve "$@"

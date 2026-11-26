@@ -22,7 +22,7 @@ import urllib.error
 import urllib.request
 from datetime import datetime, timezone
 
-from .config import REPO_ROOT, RESULTS_DIR, Model
+from .config import REPO_ROOT, RESULTS_DIR, Model, api_headers
 from . import quality
 from .engines import git_rev
 
@@ -40,7 +40,7 @@ WORDS = (
 
 def _post(url: str, body: dict, timeout: float = 1800):
     req = urllib.request.Request(
-        url, data=json.dumps(body).encode(), headers={"Content-Type": "application/json"}
+        url, data=json.dumps(body).encode(), headers=api_headers()
     )
     return urllib.request.urlopen(req, timeout=timeout)
 

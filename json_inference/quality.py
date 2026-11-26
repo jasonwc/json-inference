@@ -23,7 +23,7 @@ import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .config import REPO_ROOT, RESULTS_DIR, Model
+from .config import REPO_ROOT, RESULTS_DIR, Model, api_headers
 from .engines import git_rev
 
 ITEMS = json.loads((Path(__file__).parent / "quality_items.json").read_text())
@@ -36,7 +36,7 @@ def ask(base: str, model: str, prompt: str) -> tuple[str, float]:
     body = {"model": model, "temperature": 0, "max_tokens": MAX_TOKENS,
             "messages": [{"role": "user", "content": prompt}]}
     req = urllib.request.Request(f"{base}/chat/completions", data=json.dumps(body).encode(),
-                                 headers={"Content-Type": "application/json"})
+                                 headers=api_headers())
     t0 = time.monotonic()
     with urllib.request.urlopen(req, timeout=900) as r:
         msg = json.load(r)["choices"][0]["message"]

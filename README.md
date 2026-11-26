@@ -39,9 +39,11 @@ models take nearly all of both nodes' unified memory.
 
 ```
 cluster.toml       # how to reach the Sparks: SSH names, QSFP IPs, NCCL netdev/RoCE device
+cluster-spark-2.toml # json-spark-2 alone while it's on loan (INFERENCE_CLUSTER=spark-2)
 models/<name>.toml # one serving setup per file
-json_inference/    # the CLI (stdlib-only Python 3.11+): cli, config, engines, remote (SSH), bench, quality, web
+json_inference/    # the CLI (stdlib-only Python 3.11+): cli, config, engines, remote (SSH), bench, quality, web, spark
 bin/inference      # runs the CLI from the checkout
+bin/spark-serve, bin/spark-stop, bin/install-box  # json-spark-2 on loan (below)
 results/<model>/   # committed runs: <timestamp>.json (bench), up-*.json (switch time), quality-*.json, tool-eval/<date>/
 docs/              # write-ups of benchmark sweeps and findings
 ```
@@ -118,6 +120,28 @@ HTTP basic auth from `INFERENCE_UI_USER`/`INFERENCE_UI_PASSWORD` (12+ characters
 which the service renders from 1Password (vault json-lab, item "env: json-lab
 .envrc") into `$XDG_RUNTIME_DIR/inference-ui/ui-auth` at start. Try the page without touching the
 Sparks: `INFERENCE_UI_USER=me INFERENCE_UI_PASSWORD=... inference serve-ui --dry-run`.
+
+## json-spark-2 on loan (weekend only)
+
+While json-spark-2 is away from home on its own (no QSFP link, other people's
+logins), `INFERENCE_CLUSTER=spark-2` points the CLI at `cluster-spark-2.toml`:
+one node at `json-spark-2.local`, weights in the shared `/srv/models`, and the
+API key in `/etc/spark/api-key` (vLLM requires it; the CLI reads it over SSH).
+Two-Spark definitions refuse to run there; `up` still stops everything first.
+
+On the box itself, `spark-serve <hf-model> [--port N] [--mem F] [vllm args]`
+(json_inference/spark.py) serves any Hugging Face model next to the others: each
+gets a port from 8000-8003 and a share of the unified memory
+(`--gpu-memory-utilization`, default 0.8), and a model that would take the total
+over 0.85 is refused. `spark-stop` lists them, `spark-stop <port>` stops one.
+`inference serve-ui --read-only` is the shared status page there: no login, no
+buttons, only what each port serves and vLLM's live numbers plus memory and GPU
+from the exporters.
+
+`bin/install-box` copies the committed CLI to `/opt/json-inference` on the box,
+where json-lab's `sparks/weekend.nix` puts it on PATH and runs the status page,
+Open WebUI and the login message. Drop `cluster-spark-2.toml`, `spark.py` and the
+`bin/` helpers when the Spark is home.
 
 ## Clients
 

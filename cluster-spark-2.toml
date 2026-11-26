@@ -1,0 +1,24 @@
+# WEEKEND-ONLY: json-spark-2 on its own, on loan on Dieter's network (no
+# worker, no QSFP link). Picked with INFERENCE_CLUSTER=spark-2, from the laptop
+# and on the box (json-lab's sparks/weekend.nix sets it there). Drop it when
+# the Spark is home.
+user = "jasonwc"
+# The `spark` group's shared store (HF_HOME on the box) instead of ~/.cache.
+hf_home = "/srv/models"
+compile_cache = "/srv/models/compile-cache"
+api_key_file = "/etc/spark/api-key"
+
+[head]
+name = "json-spark-2"
+ssh = "json-spark-2.local"
+
+# spark-serve / spark-stop (json_inference/spark.py), run on the box.
+[serve]
+image = "nvcr.io/nvidia/vllm:26.05-py3"
+ports = [8000, 8001, 8002, 8003]
+# Share of the 128 GB unified memory: 0.8 leaves room for the OS with one
+# model; models running together must stay under the total.
+mem_default = 0.8
+mem_total = 0.85
+# Open WebUI, linked from the status page.
+chat_port = 3000

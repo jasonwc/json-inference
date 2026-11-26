@@ -8,8 +8,9 @@ Two engines:
             DeepSeek recipe), checked out at a pinned commit on the head with a
             rendered .env.
 
-Only one model runs at a time: large models take most of both nodes' unified
-memory, so `up` always stops whatever else is running first.
+`up` runs one model at a time: large models take most of both nodes' unified
+memory, so it always stops whatever else is running first (on a lone Spark
+that includes models started with spark-serve, see spark.py).
 """
 
 import json
@@ -23,9 +24,10 @@ from . import remote
 from .config import REPO_ROOT, RESULTS_DIR, Cluster, Model, Node, list_models, render
 
 LABEL = "json-inference.model"
+# Port and memory share of each container, which spark-serve adds up.
+PORT_LABEL = "json-inference.port"
+MEM_LABEL = "json-inference.mem"
 STATE_DIR = "~/json-inference"
-HF_CACHE = "$HOME/.cache/huggingface"
-COMPILE_CACHE = "$HOME/.cache/json-inference-compile"
 READY_TIMEOUT_S = 45 * 60
 
 
@@ -74,8 +76,8 @@ def follow(cluster: Cluster, node: Node, job: str, pid: str) -> None:
 
 
 def cancel(cluster: Cluster, model: Model) -> None:
-    """Stop the model's detached jobs (pull/start) on both nodes."""
-    for node in (cluster.head, cluster.worker):
+    """Stop the model's detached jobs (pull/start) on every node."""
+    for node in cluster.all_nodes:
         out = remote.output(
             cluster,
             node,
@@ -101,30 +103,54 @@ def detached(cluster: Cluster, node: Node, job: str, script: str, wait: bool = T
 # --- vllm ------------------------------------------------------------------
 
 
-def _docker_base(model: Model, name: str) -> list[str]:
+def gpu_mem_share(args: list[str]) -> str | None:
+    """--gpu-memory-utilization from a vllm serve argument list."""
+    for i, a in enumerate(args):
+        if a == "--gpu-memory-utilization" and i + 1 < len(args):
+            return args[i + 1]
+        if a.startswith("--gpu-memory-utilization="):
+            return a.split("=", 1)[1]
+    return None
+
+
+def docker_base(cluster: Cluster, name: str, label: str, port: int, mem: str | None) -> list[str]:
+    """`docker run` for a vLLM container, shared with spark-serve. With an API
+    key, run it after key_env(cluster) so VLLM_API_KEY passes through."""
     return [
         "docker", "run", "-d",
         "--name", name,
-        "--label", f"{LABEL}={model.name}",
+        "--label", f"{LABEL}={label}",
+        "--label", f"{PORT_LABEL}={port}",
+        *(["--label", f"{MEM_LABEL}={mem}"] if mem else []),
         "--gpus", "all",
         "--ipc", "host",
         "--network", "host",
         "--ulimit", "memlock=-1",
         "--ulimit", "stack=67108864",
         "--shm-size", "16g",
-        "-v", f"{HF_CACHE}:/root/.cache/huggingface",
+        "-v", f"{cluster.hf_home}:/root/.cache/huggingface",
         # Compile caches (vLLM's torch.compile, Triton, FlashInfer JIT) survive
         # the container, so only a model's first `up` pays for kernel builds.
         # Entries are keyed by vLLM version and model config, so images and
         # models share the directory safely.
-        "-v", f"{COMPILE_CACHE}:/root/.cache/compile",
-        "-v", f"{COMPILE_CACHE}/flashinfer:/root/.cache/flashinfer",
+        "-v", f"{cluster.compile_cache}:/root/.cache/compile",
+        "-v", f"{cluster.compile_cache}/flashinfer:/root/.cache/flashinfer",
         "-e", "VLLM_CACHE_ROOT=/root/.cache/compile/vllm",
         "-e", "TRITON_CACHE_DIR=/root/.cache/compile/triton",
         "-e", "TORCHINDUCTOR_CACHE_DIR=/root/.cache/compile/inductor",
         # Weights are staged by `pull`; never download at serve time.
         "-e", "HF_HUB_OFFLINE=1",
+        *(["-e", "VLLM_API_KEY"] if cluster.api_key_file else []),
     ]  # fmt: skip
+
+
+def key_env(cluster: Cluster) -> str:
+    """Shell prefix that puts the cluster's API key in VLLM_API_KEY."""
+    return f'VLLM_API_KEY="$(cat {shlex.quote(cluster.api_key_file)})" ' if cluster.api_key_file else ""
+
+
+def _docker_base(cluster: Cluster, model: Model, name: str) -> list[str]:
+    return docker_base(cluster, name, model.name, model.port, gpu_mem_share(model.vllm.get("args", [])))
 
 
 def _serve_args(model: Model) -> list[str]:
@@ -176,7 +202,7 @@ def vllm_pull(cluster: Cluster, model: Model, wait: bool) -> None:
             node,
             f"pull-{model.name}",
             f"docker pull -q {shlex.quote(v['image'])}\n"
-            f"hf download {shlex.quote(v['model'])}{revision}",
+            f"HF_HOME={cluster.hf_home} hf download {shlex.quote(v['model'])}{revision}",
             wait=wait,
         )
 
@@ -188,7 +214,9 @@ def vllm_up(cluster: Cluster, model: Model) -> None:
         name = f"inference-{model.name}"
         remote.log(head, f"starting {name}")
         remote.run(
-            cluster, head, _q([*_docker_base(model, name), "--entrypoint", "", image, *_serve_args(model)])
+            cluster,
+            head,
+            key_env(cluster) + _q([*_docker_base(cluster, model, name), "--entrypoint", "", image, *_serve_args(model)]),
         )
         return
 
@@ -207,7 +235,7 @@ def vllm_up(cluster: Cluster, model: Model) -> None:
             node,
             _q(
                 [
-                    *_docker_base(model, name),
+                    *_docker_base(cluster, model, name),
                     *_nccl_env(cluster, node),
                     # RDMA for NCCL. Without the device NCCL silently falls back
                     # to TCP over the QSFP netdev (NVIDIA's run_cluster.sh omits it).
@@ -267,13 +295,18 @@ def launcher_prepare(cluster: Cluster, model: Model) -> None:
     template = lc.get("env_template", ".env.example")
     copy_template = f'cat "$dir/"{shlex.quote(template)}; ' if template else ""
     env_file = shlex.quote(lc.get("env_file", ".env"))
-    worker = f"{cluster.user}@{cluster.worker.cx7_ip}"
-    mirror = (
-        f'ssh -o BatchMode=yes {worker} mkdir -p "$dir"\n'
-        f'rsync -a --delete "$dir/" {worker}:"$dir/"'
-        if lc.get("worker_checkout")
-        else ""
-    )
+    cluster.nodes(model.nodes)
+    mirror = ""
+    if cluster.worker:
+        worker = f"{cluster.user}@{cluster.worker.cx7_ip}"
+        # The recipe reaches the worker over the QSFP link; it SSHes with BatchMode.
+        mirror = (
+            f"ssh-keygen -F {cluster.worker.cx7_ip} >/dev/null 2>&1 \\\n"
+            f"  || ssh-keyscan -t ed25519 {cluster.worker.cx7_ip} 2>/dev/null >> ~/.ssh/known_hosts\n"
+        )
+        if lc.get("worker_checkout"):
+            mirror += f'ssh -o BatchMode=yes {worker} mkdir -p "$dir"\nrsync -a --delete "$dir/" {worker}:"$dir/"'
+
     remote.run(
         cluster,
         cluster.head,
@@ -285,9 +318,6 @@ git -C "$dir" -c advice.detachedHead=false checkout -q {shlex.quote(lc['rev'])}
 {env_lines}
 ENV
 }} > "$dir/"{env_file}
-# The recipe reaches the worker over the QSFP link; it SSHes with BatchMode.
-ssh-keygen -F {cluster.worker.cx7_ip} >/dev/null 2>&1 \\
-  || ssh-keyscan -t ed25519 {cluster.worker.cx7_ip} 2>/dev/null >> ~/.ssh/known_hosts
 {mirror}""",
     )
 
@@ -345,9 +375,27 @@ def endpoint(cluster: Cluster, model: Model) -> str:
     return f"http://{cluster.head.ssh}:{model.port}/v1"
 
 
+_api_keys: dict[str, str] = {}
+
+
+def api_key(cluster: Cluster) -> str | None:
+    """The cluster's API key, read from the head once per run."""
+    if not cluster.api_key_file:
+        return None
+    if cluster.name not in _api_keys:
+        _api_keys[cluster.name] = remote.output(cluster, cluster.head, f"cat {shlex.quote(cluster.api_key_file)}")
+    return _api_keys[cluster.name]
+
+
+def auth_headers(cluster: Cluster) -> dict[str, str]:
+    key = api_key(cluster)
+    return {"Authorization": f"Bearer {key}"} if key else {}
+
+
 def served_models(cluster: Cluster, port: int) -> list[str] | None:
+    req = urllib.request.Request(f"http://{cluster.head.ssh}:{port}/v1/models", headers=auth_headers(cluster))
     try:
-        with urllib.request.urlopen(f"http://{cluster.head.ssh}:{port}/v1/models", timeout=3) as r:
+        with urllib.request.urlopen(req, timeout=3) as r:
             return [m["id"] for m in json.load(r)["data"]]
     except OSError:
         return None
@@ -362,7 +410,7 @@ def pull(cluster: Cluster, model: Model, wait: bool = True) -> None:
 
 
 def down(cluster: Cluster) -> None:
-    for node in (cluster.head, cluster.worker):
+    for node in cluster.all_nodes:
         remote.run(
             cluster,
             node,
@@ -372,7 +420,8 @@ def down(cluster: Cluster) -> None:
     # wait for the GPU to be released, which never happens while another
     # recipe still holds it.
     serving = set(served_models(cluster, 8000) or [])
-    launchers = [m for m in list_models() if m.engine == "launcher"]
+    # Recipes that need more Sparks than this cluster has never ran here.
+    launchers = [m for m in list_models() if m.engine == "launcher" and m.nodes <= len(cluster.all_nodes)]
     for model in sorted(launchers, key=lambda m: m.served_name not in serving):
         launcher_stop(cluster, model)
     # Each recipe runs its own NFS server container on the head (host network,
@@ -380,7 +429,7 @@ def down(cluster: Cluster) -> None:
     # bind. The container starts the kernel's nfsd threads, which belong to its
     # PID namespace, so `docker rm -f` hangs with init stuck reaping them until
     # nfsd is shut down; do that (the write reports an I/O error but works).
-    for name in {m.launcher["nfs_container"] for m in list_models() if "nfs_container" in m.launcher}:
+    for name in {m.launcher["nfs_container"] for m in launchers if "nfs_container" in m.launcher}:
         remote.run(
             cluster,
             cluster.head,
@@ -410,6 +459,7 @@ docker rm -f {name} >/dev/null""",
 
 
 def up(cluster: Cluster, model: Model) -> None:
+    cluster.nodes(model.nodes)
     t0 = time.time()
     down(cluster)
     t1 = time.time()
@@ -464,7 +514,7 @@ def logs(cluster: Cluster, model: Model, follow_logs: bool) -> None:
 
 
 def status(cluster: Cluster) -> None:
-    for node in (cluster.head, cluster.worker):
+    for node in cluster.all_nodes:
         out = remote.output(
             cluster,
             node,

@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# WEEKEND-ONLY: copy this checkout's committed CLI to /opt/json-inference on
+# json-spark-2 (on loan on Dieter's network). json-lab's sparks/weekend.nix
+# puts its bin/ on PATH there (spark-serve, spark-stop) and runs the read-only
+# status page from it. Run after committing, like json-lab's sparks/deploy.sh.
+#
+# Usage: bin/install-box [ssh-host]   (default json-spark-2.local)
+
+repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+host="${1:-json-spark-2.local}"
+paths=(bin json_inference models cluster.toml cluster-spark-2.toml)
+
+if [ -n "$(git -C "$repo" status --porcelain -- "${paths[@]}")" ]; then
+  echo "[install-box] uncommitted changes under ${paths[*]}; commit first" >&2
+  exit 1
+fi
+
+actual="$(ssh "jasonwc@${host}" hostname)"
+if [ "$actual" != "json-spark-2" ]; then
+  echo "[install-box] ${host} is '${actual}', expected 'json-spark-2'" >&2
+  exit 1
+fi
+
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+git -C "$repo" archive HEAD "${paths[@]}" | tar -x -C "$tmp"
+git -C "$repo" rev-parse --short HEAD > "$tmp/REVISION"
+
+echo "[install-box] $(cat "$tmp/REVISION") -> ${host}:/opt/json-inference"
+ssh "jasonwc@${host}" 'sudo install -d -m 0755 /opt/json-inference'
+rsync -rlpt --delete --chown=root:root --rsync-path="sudo rsync" "$tmp/" "jasonwc@${host}:/opt/json-inference/"
+# The status page reads the code at start; before sparks/weekend.nix is
+# deployed the unit doesn't exist yet.
+ssh "jasonwc@${host}" 'sudo systemctl restart spark-status.service 2>/dev/null \
+  && echo "[install-box] spark-status restarted" || echo "[install-box] spark-status not deployed yet"'

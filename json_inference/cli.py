@@ -1,6 +1,7 @@
 """inference: run and compare models on the DGX Spark cluster."""
 
 import argparse
+import os
 
 from . import bench, engines
 from .config import list_models, load_cluster, load_model
@@ -36,12 +37,14 @@ def main() -> None:
     ui.add_argument("--host", default="127.0.0.1")
     ui.add_argument("--port", type=int, default=8091)
     ui.add_argument("--dry-run", action="store_true", help="simulate swaps instead of running the CLI")
+    ui.add_argument("--read-only", action="store_true",
+                    help="status page for a lone Spark: no login, no swapping (json-spark-2 on loan)")
     args = p.parse_args()
 
     if args.cmd == "serve-ui":
         from . import web
 
-        web.serve(args.host, args.port, args.dry_run)
+        web.serve(args.host, args.port, args.dry_run, args.read_only)
         return
 
     if args.cmd == "list":
@@ -71,6 +74,9 @@ def main() -> None:
         elif args.cmd == "logs":
             engines.logs(cluster, model, args.follow)
         elif args.cmd == "bench":
+            key = engines.api_key(cluster)
+            if key:
+                os.environ["INFERENCE_API_KEY"] = key
             if args.quality:
                 from . import quality
 
