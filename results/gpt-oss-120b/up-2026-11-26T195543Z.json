@@ -1,0 +1,7 @@
+{
+  "model": "gpt-oss-120b",
+  "timestamp": "2026-11-26T19:55:43Z",
+  "json_inference_rev": "0c56f79",
+  "stop_s": 28,
+  "start_s": 516
+}

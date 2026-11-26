@@ -106,11 +106,8 @@ where it runs as the `inference-ui` systemd user service (json-workstation
 `hosts/json-mini/inference-ui.nix`). It shows what's serving and vLLM's live
 running/waiting requests, every definition with its latest benchmark, and
 offers Swap (`inference up`) and Stop (`inference down`) with a confirmation,
-since Byrdpip, Osty, voice and Paper lose the model while the Sparks switch.
-Definitions whose served name Paper doesn't route are marked "Paper doesn't route this
-model": Jason's production Paper org routes exact names only, by default just
-`deepseek-v4-flash-vision-exp` (override with `INFERENCE_UI_PAPER_MODELS`); with any other
-model, Byrdpip's turns fall back to the local endpoint, uncaptured. The table also shows the
+since Byrdpip, Osty and voice lose the model while the Sparks switch.
+The table also shows the
 latest `--quality` score. One operation at a time; its log and
 result live in `~/.local/state/json-inference/ui/`. Pull, bench and sweep stay
 on the CLI.
