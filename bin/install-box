@@ -30,7 +30,7 @@ git -C "$repo" rev-parse --short HEAD > "$tmp/REVISION"
 
 echo "[install-box] $(cat "$tmp/REVISION") -> ${host}:/opt/json-inference"
 # Unpacked as root (root-owned, read-only for everyone else), then swapped in whole.
-tar -C "$tmp" -cf - . | ssh "jasonwc@${host}" 'set -e
+COPYFILE_DISABLE=1 tar --no-xattrs -C "$tmp" -cf - . | ssh "jasonwc@${host}" 'set -e
   sudo rm -rf /opt/json-inference.new
   sudo install -d -m 0755 /opt/json-inference.new
   sudo tar -C /opt/json-inference.new --no-same-owner -xf -
