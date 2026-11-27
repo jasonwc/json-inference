@@ -29,8 +29,13 @@ git -C "$repo" archive HEAD "${paths[@]}" | tar -x -C "$tmp"
 git -C "$repo" rev-parse --short HEAD > "$tmp/REVISION"
 
 echo "[install-box] $(cat "$tmp/REVISION") -> ${host}:/opt/json-inference"
-ssh "jasonwc@${host}" 'sudo install -d -m 0755 /opt/json-inference'
-rsync -rlpt --delete --chown=root:root --rsync-path="sudo rsync" "$tmp/" "jasonwc@${host}:/opt/json-inference/"
+# Unpacked as root (root-owned, read-only for everyone else), then swapped in whole.
+tar -C "$tmp" -cf - . | ssh "jasonwc@${host}" 'set -e
+  sudo rm -rf /opt/json-inference.new
+  sudo install -d -m 0755 /opt/json-inference.new
+  sudo tar -C /opt/json-inference.new --no-same-owner -xf -
+  sudo rm -rf /opt/json-inference
+  sudo mv /opt/json-inference.new /opt/json-inference'
 # The status page reads the code at start; before sparks/weekend.nix is
 # deployed the unit doesn't exist yet.
 ssh "jasonwc@${host}" 'sudo systemctl restart spark-status.service 2>/dev/null \
