@@ -24,6 +24,8 @@ if [ "$actual" != "json-spark-2" ]; then
 fi
 
 tmp="$(mktemp -d)"
+# mktemp makes it 0700, and tar carries that over to /opt/json-inference.
+chmod 0755 "$tmp"
 trap 'rm -rf "$tmp"' EXIT
 git -C "$repo" archive HEAD "${paths[@]}" | tar -x -C "$tmp"
 git -C "$repo" rev-parse --short HEAD > "$tmp/REVISION"
