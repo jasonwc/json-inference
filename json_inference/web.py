@@ -18,18 +18,9 @@ the definitions and passed to the CLI as argv, never through a shell.
 
 --dry-run replaces the CLI with a short simulation, for testing the page without
 touching the Sparks.
-
---read-only is a status page for a lone Spark that other people share
-(json-spark-2 on loan): no login, no buttons, nothing to POST. It shows every
-model serving on the cluster's [serve].ports with vLLM's live numbers (requests
-running and waiting, tokens per second, KV-cache use) and the machine's memory
-and GPU from the node and GPU exporters (:9100, :9835). It reads only /metrics,
-which vLLM serves without the API key. INFERENCE_STATUS_HOST overrides the
-host it reads them from (default: the head's SSH name).
 """
 
 import base64
-import collections
 import hmac
 import json
 import os
@@ -193,96 +184,6 @@ def state() -> dict:
     return {"serving": _served(), "activity": _activity(), "job": job, "models": _models()}
 
 
-# --- read-only status (a lone Spark) ------------------------------------------
-
-_SAMPLE = re.compile(r"^([a-zA-Z_:][a-zA-Z0-9_:]*)(?:\{([^}]*)\})? ([0-9.eE+-]+|NaN|[+-]Inf)$", re.M)
-_LABELS = re.compile(r'(\w+)="((?:[^"\\]|\\.)*)"')
-# Per port, recent (time, generation tokens, prompt tokens) for the rates.
-_counters: dict[int, collections.deque] = collections.defaultdict(lambda: collections.deque(maxlen=20))
-RATE_WINDOW_S = 30
-
-
-def _scrape(url: str) -> dict[str, list[tuple[dict, float]]] | None:
-    try:
-        with urllib.request.urlopen(url, timeout=2) as r:
-            text = r.read().decode(errors="replace")
-    except OSError:
-        return None
-    out: dict[str, list[tuple[dict, float]]] = {}
-    for name, labels, value in _SAMPLE.findall(text):
-        out.setdefault(name, []).append((dict(_LABELS.findall(labels or "")), float(value)))
-    return out
-
-
-def _total(m: dict, *names: str) -> float | None:
-    for n in names:
-        if n in m:
-            return sum(v for _, v in m[n])
-    return None
-
-
-def _status_host() -> str:
-    return os.environ.get("INFERENCE_STATUS_HOST") or _head()
-
-
-def _port_state(host: str, port: int, now: float) -> dict | None:
-    m = _scrape(f"http://{host}:{port}/metrics")
-    if m is None:
-        _counters.pop(port, None)
-        return None
-    names = sorted({lab.get("model_name", "") for lab, _ in m.get("vllm:num_requests_running", [])} - {""})
-    cfg = (m.get("vllm:cache_config_info") or [({}, 0)])[0][0]
-    gen, prompt = _total(m, "vllm:generation_tokens_total"), _total(m, "vllm:prompt_tokens_total")
-    hist = _counters[port]
-    if gen is not None and prompt is not None:
-        hist.append((now, gen, prompt))
-    while len(hist) > 2 and now - hist[0][0] > RATE_WINDOW_S:
-        hist.popleft()
-    rate = lambda i: round((hist[-1][i] - hist[0][i]) / (hist[-1][0] - hist[0][0]), 1)  # noqa: E731
-    span = hist[-1][0] - hist[0][0] if len(hist) > 1 else 0
-    kv = _total(m, "vllm:kv_cache_usage_perc", "vllm:gpu_cache_usage_perc")
-    running, waiting = _total(m, "vllm:num_requests_running"), _total(m, "vllm:num_requests_waiting")
-    return {
-        "port": port,
-        "models": names,
-        "mem": cfg.get("gpu_memory_utilization"),
-        "running": None if running is None else int(running),
-        "waiting": None if waiting is None else int(waiting),
-        "kv_pct": None if kv is None else round(kv * 100, 1),
-        "gen_tok_s": rate(1) if span >= 2 else None,
-        "prompt_tok_s": rate(2) if span >= 2 else None,
-    }
-
-
-def state_read_only() -> dict:
-    cluster = load_cluster()
-    host, now = _status_host(), time.time()
-    ports = cluster.serve.get("ports", [8000])
-    with _lock:
-        serving = [s for s in (_port_state(host, p, now) for p in ports) if s]
-    machine: dict = {}
-    node = _scrape(f"http://{host}:9100/metrics") or {}
-    total, avail = _total(node, "node_memory_MemTotal_bytes"), _total(node, "node_memory_MemAvailable_bytes")
-    if total and avail is not None:
-        machine |= {"mem_total_gib": round(total / 2**30, 1), "mem_used_gib": round((total - avail) / 2**30, 1)}
-    gpu = _scrape(f"http://{host}:9835/metrics") or {}
-    for key, metric, scale in (("gpu_util_pct", "nvidia_smi_utilization_gpu_ratio", 100),
-                               ("gpu_temp_c", "nvidia_smi_temperature_gpu", 1),
-                               ("gpu_power_w", "nvidia_smi_power_draw_watts", 1)):  # fmt: skip
-        v = _total(gpu, metric)
-        if v is not None:
-            machine[key] = round(v * scale, 1)
-    return {
-        "host": cluster.head.name,
-        "serving": serving,
-        "machine": machine,
-        "ports": ports,
-        "chat_port": cluster.serve.get("chat_port"),
-        "api_key_file": cluster.api_key_file,
-        "mem_total": cluster.serve.get("mem_total"),
-    }
-
-
 # --- jobs -------------------------------------------------------------------
 
 
@@ -342,7 +243,6 @@ class Handler(BaseHTTPRequestHandler):
     user = ""
     password = ""
     dry_run = False
-    read_only = False
     trusted_proxies: frozenset = frozenset()
 
     def log_message(self, fmt, *args):  # one line per request, no auth headers
@@ -382,7 +282,7 @@ class Handler(BaseHTTPRequestHandler):
         self._send(code, json.dumps(obj).encode(), "application/json")
 
     def _gate(self) -> bool:
-        if self.read_only or self._authed():
+        if self._authed():
             return True
         self._send(401, b"login required\n", "text/plain", {"WWW-Authenticate": 'Basic realm="inference"'})
         return False
@@ -391,16 +291,13 @@ class Handler(BaseHTTPRequestHandler):
         if not self._gate():
             return
         if self.path in ("/", "/index.html"):
-            self._send(200, (STATUS_PAGE if self.read_only else PAGE).encode(), "text/html; charset=utf-8")
+            self._send(200, PAGE.encode(), "text/html; charset=utf-8")
         elif self.path == "/api/state":
-            self._json(200, state_read_only() if self.read_only else state())
+            self._json(200, state())
         else:
             self._send(404, b"not found\n", "text/plain")
 
     def do_POST(self) -> None:
-        if self.read_only:
-            self._send(404, b"not found\n", "text/plain")
-            return
         if not self._gate():
             return
         origin = self.headers.get("Origin")
@@ -422,12 +319,7 @@ class Handler(BaseHTTPRequestHandler):
         self._json(200 if ok else 409, {"ok": ok, "message": msg})
 
 
-def serve(host: str, port: int, dry_run: bool, read_only: bool = False) -> None:
-    if read_only:
-        Handler.read_only = True
-        print(f"[inference] read-only status page on http://{host}:{port}", flush=True)
-        ThreadingHTTPServer((host, port), Handler).serve_forever()
-        return
+def serve(host: str, port: int, dry_run: bool) -> None:
     user, password = os.environ.get("INFERENCE_UI_USER", ""), os.environ.get("INFERENCE_UI_PASSWORD", "")
     if not user or len(password) < 12:
         raise SystemExit("set INFERENCE_UI_USER and INFERENCE_UI_PASSWORD (12+ characters)")
@@ -493,64 +385,6 @@ async function refresh(){let s;try{s=await (await fetch("/api/state",{cache:"no-
   <td class="num">${v(r.ttft_s)}</td><td class="num">${v(r.decode_tok_s)}</td><td class="num hide-sm">${v(r.code_tok_s)}</td><td class="num hide-sm">${v(r.quality)}</td><td class="num hide-sm">${v(r.start_s)}</td>
   <td class="hide-sm">${esc(r.date||"never")}</td><td><button class="primary" ${busy||on?"disabled":""} data-m="${esc(m.name)}">Swap</button></td></tr>`}).join("");
  document.querySelectorAll("button[data-m]").forEach(b=>b.onclick=()=>swap(b.dataset.m));}
-refresh();setInterval(refresh,3000);
-</script></body></html>
-"""
-
-
-STATUS_PAGE = """<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Spark status</title>
-<style>
-:root{--bg:#f6f7f9;--fg:#1d2330;--muted:#667085;--card:#fff;--line:#e3e6ec;--accent:#2563eb;--ok:#15803d;--bad:#b42318;--warn:#b54708}
-@media (prefers-color-scheme:dark){:root{--bg:#0f1218;--fg:#e6e9ef;--muted:#98a2b3;--card:#171b23;--line:#262c38;--accent:#5b8def;--ok:#4ade80;--bad:#f87171;--warn:#fbbf24}}
-*{box-sizing:border-box}body{margin:0;font:15px/1.45 system-ui,sans-serif;background:var(--bg);color:var(--fg)}
-main{max-width:1000px;margin:0 auto;padding:16px}h1{font-size:20px;margin:4px 0 12px}h2{font-size:15px;margin:0 0 10px}
-.card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:14px;margin-bottom:14px}
-.now{display:flex;flex-wrap:wrap;gap:22px;align-items:baseline}.big{font-size:20px;font-weight:600}.muted{color:var(--muted)}
-.bar{height:6px;border-radius:3px;background:var(--line);margin-top:4px;width:160px;overflow:hidden}.bar>i{display:block;height:100%;background:var(--accent)}
-table{width:100%;border-collapse:collapse}th,td{text-align:left;padding:8px 6px;border-bottom:1px solid var(--line);vertical-align:top}
-th{font-size:12px;color:var(--muted);font-weight:600}td.num{text-align:right;white-space:nowrap}
-code{font:13px ui-monospace,monospace;background:var(--bg);border:1px solid var(--line);border-radius:5px;padding:1px 5px;word-break:break-all}
-.serving{color:var(--ok)}.warn{color:var(--warn)}
-@media (max-width:640px){.hide-sm{display:none}}
-</style></head><body><main>
-<h1><span id="host">Spark</span> <span class="muted" style="font-size:14px">· status (read-only)</span></h1>
-<div class="card"><div class="now">
-<div><div class="muted">Memory used</div><div class="big" id="mem">–</div><div class="bar"><i id="membar" style="width:0"></i></div></div>
-<div><div class="muted">GPU</div><div class="big" id="gpu">–</div></div>
-<div><div class="muted">Temperature</div><div class="big" id="temp">–</div></div>
-<div><div class="muted">Power</div><div class="big" id="power">–</div></div>
-<div><div class="muted">Memory shares</div><div class="big" id="shares">–</div></div>
-</div></div>
-<div class="card"><h2>Serving</h2><table><thead><tr><th>Port</th><th>Model</th><th class="num">Share</th><th class="num">Running</th>
-<th class="num">Waiting</th><th class="num">Output tok/s</th><th class="num hide-sm">Prompt tok/s</th><th class="num hide-sm">KV cache</th></tr></thead>
-<tbody id="serving"></tbody></table></div>
-<div class="card"><h2>Use it</h2>
-<p>API (OpenAI-compatible): <code id="api">–</code> with the key in <code id="key">–</code>.
-Chat: <a id="chat" href="#">Open WebUI</a>.</p>
-<p>On the box: <code>spark-serve &lt;hf-model&gt; [--port N] [--mem F] [vllm args]</code> serves a model alongside the others;
-<code>spark-stop</code> lists them, <code>spark-stop &lt;port&gt;</code> stops one. Shares add up to at most <span id="limit">–</span> of the memory: check here before starting one.</p></div>
-</main><script>
-const esc=s=>String(s??"").replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
-const v=(x,u)=>x===undefined||x===null?"–":x+(u||"");
-async function refresh(){let s;try{s=await (await fetch("/api/state",{cache:"no-store"})).json();}catch(e){return;}
- const m=s.machine||{},h=location.hostname;document.getElementById("host").textContent=s.host;document.title=s.host+" status";
- document.getElementById("mem").textContent=m.mem_total_gib?m.mem_used_gib+" / "+m.mem_total_gib+" GiB":"–";
- document.getElementById("membar").style.width=m.mem_total_gib?(100*m.mem_used_gib/m.mem_total_gib).toFixed(0)+"%":"0";
- document.getElementById("gpu").textContent=v(m.gpu_util_pct,"%");document.getElementById("temp").textContent=v(m.gpu_temp_c," °C");
- document.getElementById("power").textContent=v(m.gpu_power_w," W");
- const shares=s.serving.map(x=>parseFloat(x.mem)).filter(x=>!isNaN(x));
- document.getElementById("shares").textContent=s.serving.length?(shares.reduce((a,b)=>a+b,0).toFixed(2)+" of "+s.mem_total):"none";
- document.getElementById("limit").textContent=s.mem_total;
- const p=(s.serving[0]||{}).port||s.ports[0];document.getElementById("api").textContent="http://"+h+":"+p+"/v1";
- document.getElementById("key").textContent=s.api_key_file||"(none)";
- const chat=document.getElementById("chat");chat.href=s.chat_port?"http://"+h+":"+s.chat_port:"#";chat.textContent=s.chat_port?"http://"+h+":"+s.chat_port:"not set up";
- document.getElementById("serving").innerHTML=s.serving.length?s.serving.map(x=>`<tr><td>:${x.port}</td>
-  <td><b>${esc(x.models.join(", ")||"(starting)")}</b> <span class="serving">●</span></td><td class="num">${v(x.mem)}</td>
-  <td class="num">${v(x.running)}</td><td class="num ${x.waiting>0?"warn":""}">${v(x.waiting)}</td><td class="num">${v(x.gen_tok_s)}</td>
-  <td class="num hide-sm">${v(x.prompt_tok_s)}</td><td class="num hide-sm">${v(x.kv_pct,"%")}</td></tr>`).join("")
-  :`<tr><td colspan="8" class="muted">Nothing is serving on ${s.ports.map(x=>":"+x).join(", ")}.</td></tr>`;}
 refresh();setInterval(refresh,3000);
 </script></body></html>
 """

@@ -134,13 +134,14 @@ On the box itself, `spark-serve <hf-model> [--port N] [--mem F] [vllm args]`
 gets a port from 8000-8003 and a share of the unified memory
 (`--gpu-memory-utilization`, default 0.8), and a model that would take the total
 over 0.85 is refused. `spark-stop` lists them, `spark-stop <port>` stops one.
-`inference serve-ui --read-only` is the shared status page there: no login, no
-buttons, only what each port serves and vLLM's live numbers plus memory and GPU
-from the exporters.
+The status page there (http://json-spark-2.local:8091) is the guests' own:
+`spark/` in Dieter's lucifera repo (ddehling/lucifera), with a list of what runs
+on each port, installed with its `spark/install.sh`. It shows spark-serve's
+containers by the labels below.
 
 `bin/install-box` copies the committed CLI to `/opt/json-inference` on the box,
-where json-lab's `sparks/weekend.nix` puts it on PATH and runs the status page,
-Open WebUI and the login message. Drop `cluster-spark-2.toml`, `spark.py` and the
+where json-lab's `sparks/weekend.nix` puts it on PATH and runs Open WebUI and
+the login message. Drop `cluster-spark-2.toml`, `spark.py` and the
 `bin/` helpers when the Spark is home.
 
 ## Clients

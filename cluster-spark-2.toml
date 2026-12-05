@@ -20,5 +20,3 @@ ports = [8000, 8001, 8002, 8003]
 # model; models running together must stay under the total.
 mem_default = 0.8
 mem_total = 0.85
-# Open WebUI, linked from the status page.
-chat_port = 3000

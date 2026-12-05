@@ -5,7 +5,8 @@ models can run side by side, each in its own vLLM container on a port from
 [serve].ports with its own share of the unified memory
 (--gpu-memory-utilization); spark-serve refuses one that would take the total
 over [serve].mem_total. The containers carry the same labels as `inference
-up`'s, so `inference down` / `status` and the status page see them too.
+up`'s, so `inference down` / `status` see them too, and so does the status page
+(lucifera's spark/), which shows the port, share and user labels.
 
   spark-serve <hf-model> [--port N] [--mem F] [--image IMG] [--no-download] [--no-wait] [vllm args...]
   spark-stop [model|port|container ...] [--all]

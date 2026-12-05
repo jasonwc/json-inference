@@ -37,14 +37,12 @@ def main() -> None:
     ui.add_argument("--host", default="127.0.0.1")
     ui.add_argument("--port", type=int, default=8091)
     ui.add_argument("--dry-run", action="store_true", help="simulate swaps instead of running the CLI")
-    ui.add_argument("--read-only", action="store_true",
-                    help="status page for a lone Spark: no login, no swapping (json-spark-2 on loan)")
     args = p.parse_args()
 
     if args.cmd == "serve-ui":
         from . import web
 
-        web.serve(args.host, args.port, args.dry_run, args.read_only)
+        web.serve(args.host, args.port, args.dry_run)
         return
 
     if args.cmd == "list":

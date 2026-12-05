@@ -21,7 +21,7 @@ between them). The Sparks' OS, network and monitoring belong to json-lab
   - `remote.py`: SSH runner for the Sparks
   - `bench.py`: benchmark and results table
   - `quality.py` + `quality_items.json`: `bench --quality`, a small deterministic quality suite (original items; results/<model>/quality-*.json)
-  - `web.py`: `inference serve-ui`, the model-swap page at models.lab.json-lab.online (Authelia; models.json.lab redirects; runs on json-mini); `--read-only` is the no-login status page on json-spark-2 while it's on loan
+  - `web.py`: `inference serve-ui`, the model-swap page at models.lab.json-lab.online (Authelia; models.json.lab redirects; runs on json-mini). json-spark-2's status page while it's on loan is lucifera's `spark/` (ddehling/lucifera), not here
   - `spark.py`: WEEKEND-ONLY `spark-serve` / `spark-stop`, run on json-spark-2 itself: several vLLM containers side by side, each with a port and a memory share
 - `bin/inference`: runs the CLI from the checkout (the devshell puts `bin/` on PATH)
 - `bin/install-box`: WEEKEND-ONLY, copies the committed CLI to `/opt/json-inference` on json-spark-2 (json-lab's `sparks/weekend.nix` runs it from there)
