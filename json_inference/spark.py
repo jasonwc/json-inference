@@ -31,6 +31,9 @@ from .config import Cluster, load_cluster
 from .engines import LABEL, MEM_LABEL, PORT_LABEL, docker_base, gpu_mem_share
 
 USER_LABEL = "json-inference.user"
+# lucifera's spark/ runs some models as systemd services (they carry this label);
+# spark-stop leaves those to systemctl, or systemd would only start them again.
+UNIT_LABEL = "lucifera.unit"
 READY_TIMEOUT_S = 45 * 60
 
 
@@ -45,19 +48,19 @@ def running(cluster: Cluster) -> list[dict]:
     """Every labelled model container, with its port and memory share."""
     fmt = "\t".join(
         ["{{.Names}}", f'{{{{.Label "{LABEL}"}}}}', f'{{{{.Label "{PORT_LABEL}"}}}}', f'{{{{.Label "{MEM_LABEL}"}}}}',
-         f'{{{{.Label "{USER_LABEL}"}}}}', "{{.Status}}"]
+         f'{{{{.Label "{USER_LABEL}"}}}}', f'{{{{.Label "{UNIT_LABEL}"}}}}', "{{.Status}}"]
     )  # fmt: skip
     out = subprocess.run(
         ["docker", "ps", "--filter", f"label={LABEL}", "--format", fmt], check=True, capture_output=True, text=True
     ).stdout
     rows = []
     for line in out.splitlines():
-        name, model, port, mem, user, status = (line.split("\t") + [""] * 6)[:6]
+        name, model, port, mem, user, unit, status = (line.split("\t") + [""] * 7)[:7]
         # `inference up`'s two-Spark containers predate the port/mem labels.
         rows.append({
             "name": name, "model": model, "port": int(port) if port.isdigit() else 8000,
             "mem": float(mem) if mem else float(cluster.serve.get("mem_default", 0.8)),
-            "user": user or "-", "status": status,
+            "user": user or "-", "unit": unit, "status": status,
         })  # fmt: skip
     return sorted(rows, key=lambda r: r["port"])
 
@@ -225,7 +228,10 @@ def stop(argv: list[str]) -> None:
 
     rows = running(cluster)
     if args.all:
-        targets = rows
+        targets = [r for r in rows if not r["unit"]]
+        for r in rows:
+            if r["unit"]:
+                print(f"[spark-stop] leaving {r['model']} on :{r['port']}: it's {r['unit']} (sudo systemctl stop {r['unit']})")
     elif not args.which:
         print_running(rows)
         return
@@ -238,6 +244,10 @@ def stop(argv: list[str]) -> None:
                 print_running(rows)
                 raise SystemExit(f"\n'{w}' matches {len(hits)} models; use the port")
             targets += hits
+    if managed := [r for r in targets if r["unit"]]:
+        units = " ".join(r["unit"] for r in managed)
+        raise SystemExit(f"[spark-stop] {', '.join(r['model'] for r in managed)} runs as a systemd service (lucifera spark/); "
+                         f"stop it with: sudo systemctl stop {units}  (or take it out of lucifera's spark/services.toml)")
     for r in targets:
         print(f"[spark-stop] stopping {r['model']} on :{r['port']} ({r['name']})", flush=True)
         subprocess.run(["docker", "rm", "-f", r["name"]], check=True, stdout=subprocess.DEVNULL)
